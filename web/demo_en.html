@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>CamPhotoscan Demo</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:Segoe UI,Roboto,-apple-system,sans-serif;background:#1e1e1e;color:#eee;display:flex;height:100vh;height:100dvh}
+  #left{flex:1;position:relative;background:#000;min-height:0}
+  video,#det{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+  #overlay{position:absolute;top:16px;left:0;right:0;text-align:center;font-size:48px;font-weight:bold;text-shadow:0 0 8px #000;pointer-events:none}
+  #flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .25s}
+  #right{width:340px;padding:16px;overflow-y:auto}
+  label{display:block;margin:10px 0 4px;font-size:13px;color:#aaa}
+  select,input,button{width:100%;padding:10px;font-size:16px;border-radius:6px;border:1px solid #555;background:#2d2d2d;color:#eee}
+  button{margin-top:8px;cursor:pointer;background:#0e639c;border:none}
+  button:disabled{background:#444;color:#888;cursor:not-allowed}
+  #btnCancel{background:#a1260d}
+  #status{margin-top:12px;padding:10px;background:#333;border-radius:6px;min-height:40px;font-size:14px}
+  #thumbs{display:flex;flex-wrap:wrap;gap:4px;margin-top:10px}
+  #thumbs img{width:72px;height:54px;object-fit:cover;border:1px solid #555}
+  .row{display:flex;gap:8px}.row>div{flex:1}
+  .chk{display:flex;align-items:center;gap:6px;margin-top:8px;font-size:14px}.chk input{width:auto}
+  @media (max-width:800px){
+    body{flex-direction:column;height:auto}
+    #left{flex:none;height:60vh;height:60dvh}
+    #right{width:100%}
+  }
+</style>
+</head>
+<body>
+<div id="left">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="det"></canvas>
+  <div id="overlay"></div>
+  <div id="flash"></div>
+</div>
+<div id="right">
+  <h3 style="margin:0">CamPhotoscan Demo</h3>
+  <label>Camera</label>
+  <select id="camSel"></select>
+  <div id="folderBox">
+    <label>Save folder</label>
+    <button id="btnFolder">Choose folder (e.g. C:\Photos\PHOTOSCAN)</button>
+    <div id="folderName" style="font-size:13px;margin-top:4px;color:#8c8">Not selected (will ask on Save)</div>
+  </div>
+  <label>Device type</label>
+  <select id="typeSel">
+    <option value="Mobile" data-n="6">Mobile (6 photos)</option>
+    <option value="Watch" data-n="4">Watch (4 photos)</option>
+    <option value="Tablet" data-n="8">Tablet (8 photos)</option>
+    <option value="Laptop" data-n="12">Laptop (12 photos)</option>
+  </select>
+  <label class="chk"><input type="checkbox" id="auto" checked> Auto-detect device type</label>
+  <div class="row">
+    <div><label>Photos (4-12)</label><input id="count" type="number" min="4" max="12" value="6"></div>
+    <div><label>Interval (sec)</label><input id="interval" type="number" min="1" max="10" value="3"></div>
+  </div>
+  <button id="btnStart">Start (Space)</button>
+  <button id="btnA4" disabled>Capture A4 paper (W-Bill No)</button>
+  <label>W-Bill No</label>
+  <input id="wbill" placeholder="Enter after A4 photo" disabled autocapitalize="characters">
+  <button id="btnSave" disabled>Save (Enter)</button>
+  <button id="btnCancel">Cancel / Reset</button>
+  <div id="status">Please allow camera access</div>
+  <div id="thumbs"></div>
+</div>
+
+<!-- Object detection (needs internet the first time) + ZIP for phones -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video'), det = $('det'), dctx = det.getContext('2d');
+let stream, rootDir = null, shots = [], startTime = null, running = false, timer = null, model = null;
+const setStatus = m => $('status').textContent = m;
+
+// Folder picker only works on desktop Edge/Chrome. The chosen folder is remembered (IndexedDB).
+const HAS_PICKER = !!window.showDirectoryPicker;
+function idb(val) {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('camphotoscan', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onerror = () => rej(r.error);
+    r.onsuccess = () => {
+      const s = r.result.transaction('kv', val ? 'readwrite' : 'readonly').objectStore('kv');
+      const q = val ? s.put(val, 'root') : s.get('root');
+      q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+    };
+  });
+}
+const showFolder = () => $('folderName').textContent = rootDir ? 'Saving to: ' + rootDir.name : 'Not selected (will ask on Save)';
+if (!HAS_PICKER) $('folderBox').style.display = 'none';
+else idb().then(h => { if (h) { rootDir = h; showFolder(); } }).catch(() => {}).finally(showFolder);
+async function ensureFolder() {            // called inside the Save click
+  if (!rootDir) { rootDir = await showDirectoryPicker({ mode: 'readwrite' }); idb(rootDir).catch(() => {}); showFolder(); }
+  if ((await rootDir.queryPermission({ mode: 'readwrite' })) !== 'granted' &&
+      (await rootDir.requestPermission({ mode: 'readwrite' })) !== 'granted') throw new Error('No permission to write to folder');
+}
+
+// ---------- Camera (rear camera by default on phones) ----------
+async function startCam(deviceId) {
+  if (!navigator.mediaDevices) return setStatus('Camera needs HTTPS. Open this page via https:// (see serve_https.py).');
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: deviceId
+    ? { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+    : { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+  video.srcObject = stream;
+  await video.play().catch(() => {});
+}
+async function listCams() {
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  $('camSel').innerHTML = devs.map((d, i) => `<option value="${d.deviceId}">${(d.label || 'Camera ' + (i + 1)).replace(/</g, '')}</option>`).join('');
+  const cur = stream.getVideoTracks()[0].getSettings().deviceId;
+  if (cur) $('camSel').value = cur;
+}
+$('camSel').onchange = e => startCam(e.target.value);
+startCam().then(listCams).then(() => setStatus('Camera ready. Loading detector...'))
+  .catch(e => setStatus('Cannot open camera: ' + e.message));
+
+// ---------- Detection: red label on screen ----------
+const MAP = { 'cell phone': 'Mobile', 'laptop': 'Laptop', 'clock': 'Watch', 'tv': 'Tablet' };
+function classify(p) {
+  let name = MAP[p.class];
+  // big "cell phone" box = probably a tablet
+  if (name === 'Mobile' && (p.bbox[2] * p.bbox[3]) / (video.videoWidth * video.videoHeight) > 0.3) name = 'Tablet';
+  return name;
+}
+let lastName = null, sameCount = 0;
+async function detectLoop() {
+  if (model && video.videoWidth) {
+    det.width = video.videoWidth; det.height = video.videoHeight;
+    const preds = await model.detect(video, 5, 0.5);
+    dctx.clearRect(0, 0, det.width, det.height);
+    const fs = Math.round(det.height / 12);
+    dctx.lineWidth = Math.max(3, det.height / 200); dctx.font = `bold ${fs}px sans-serif`;
+    let best = null;
+    for (const p of preds) {
+      const name = classify(p); if (!name) continue;
+      const [x, y, w, h] = p.bbox;
+      dctx.strokeStyle = 'red'; dctx.strokeRect(x, y, w, h);
+      const txt = `${name} ${Math.round(p.score * 100)}%`;
+      dctx.fillStyle = 'rgba(0,0,0,.6)'; dctx.fillRect(x, Math.max(0, y - fs - 8), dctx.measureText(txt).width + 16, fs + 8);
+      dctx.fillStyle = 'red'; dctx.fillText(txt, x + 8, Math.max(fs, y - 8));
+      if (!best || p.score > best.score) best = { name, score: p.score };
+    }
+    // auto-select type after 5 identical detections in a row (only when idle)
+    const n = best && best.name;
+    sameCount = n && n === lastName ? sameCount + 1 : 0; lastName = n;
+    if ($('auto').checked && !running && !shots.length && sameCount === 5 && $('typeSel').value !== n) {
+      $('typeSel').value = n; $('typeSel').onchange();
+      setStatus(`Detected: ${n}. Press Start.`);
+    }
+  }
+  setTimeout(detectLoop, 200);
+}
+(async () => {
+  try {
+    model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+    setStatus('Ready. Put the device in front of the camera, then press Start.');
+  } catch (e) { setStatus('Detector not loaded (offline?). Choose device type manually.'); }
+  detectLoop();
+})();
+
+// ---------- Folder ----------
+$('btnFolder').onclick = async () => {
+  try { rootDir = await showDirectoryPicker({ mode: 'readwrite' }); idb(rootDir).catch(() => {}); showFolder(); }
+  catch (e) {}
+};
+
+// ---------- W-Bill No auto scan: barcode/QR (ZXing), fallback OCR (Tesseract) ----------
+let scanning = false, lastCode = null, hits = 0;
+const zx = window.ZXing ? new ZXing.MultiFormatReader() : null;
+const zxHints = window.ZXing ? new Map([[ZXing.DecodeHintType.TRY_HARDER, true]]) : null;
+function decodeBarcode() {
+  if (!zx || !video.videoWidth) return null;
+  const w = Math.min(1280, video.videoWidth), h = Math.round(video.videoHeight * w / video.videoWidth);
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const ctx = c.getContext('2d'); ctx.drawImage(video, 0, 0, w, h);
+  const d = ctx.getImageData(0, 0, w, h).data, lum = new Uint8ClampedArray(w * h);
+  for (let i = 0; i < lum.length; i++) lum[i] = (d[i * 4] * 77 + d[i * 4 + 1] * 150 + d[i * 4 + 2] * 29) >> 8;
+  try {
+    const bmp = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.RGBLuminanceSource(lum, w, h)));
+    return zx.decode(bmp, zxHints).getText().trim();
+  } catch (e) { return null; } finally { zx.reset(); }
+}
+function scanLoop() {
+  if (!scanning) return;
+  const code = decodeBarcode();
+  if (code) { hits = code === lastCode ? hits + 1 : 1; lastCode = code; }
+  if (hits >= 2) { scanning = false; captureA4(code, 'barcode'); return; }   // same code twice = stable
+  setTimeout(scanLoop, 250);
+}
+function loadScript(src) {
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+}
+async function ocrWbill(blob) {
+  setStatus('No barcode found — reading text (OCR)...');
+  if (!window.Tesseract) await loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js');
+  const { data } = await Tesseract.recognize(blob, 'eng');
+  // pick the longest token with 8+ letters/digits that contains digits
+  const cands = (data.text.toUpperCase().match(/[A-Z0-9-]{8,}/g) || []).filter(t => /\d{6,}/.test(t));
+  return cands.sort((a, b) => b.length - a.length)[0] || null;
+}
+async function captureA4(code, how) {
+  scanning = false; $('btnA4').disabled = true;
+  await snap();
+  if (!code) { try { code = await ocrWbill(shots[shots.length - 1]); how = 'OCR'; } catch (e) { code = null; } }
+  $('wbill').disabled = $('btnSave').disabled = false;
+  if (code) { $('wbill').value = code.replace(/[\\/:*?"<>|\s]/g, ''); beep(); setStatus(`W-Bill No read by ${how}. Check it, then press Save.`); $('btnSave').focus(); }
+  else { setStatus('Could not read W-Bill No. Please type it, then press Save.'); $('wbill').focus(); }
+}
+
+// ---------- Capture ----------
+function beep() {
+  try { const c = new (window.AudioContext || window.webkitAudioContext)(), o = c.createOscillator();
+    o.connect(c.destination); o.frequency.value = 880; o.start(); o.stop(c.currentTime + 0.12); } catch (e) {}
+}
+function snap() {
+  return new Promise(resolve => {
+    const c = document.createElement('canvas');
+    c.width = video.videoWidth; c.height = video.videoHeight;
+    c.getContext('2d').drawImage(video, 0, 0);          // red labels are NOT in the photo
+    $('flash').style.opacity = 1; setTimeout(() => $('flash').style.opacity = 0, 120); beep();
+    c.toBlob(b => { shots.push(b); const i = document.createElement('img'); i.src = URL.createObjectURL(b); $('thumbs').appendChild(i); resolve(); }, 'image/jpeg', 0.92);
+  });
+}
+function countdown(sec) {
+  return new Promise(resolve => {
+    let s = sec;
+    const tick = () => {
+      if (!running) return resolve(false);
+      if (s <= 0) { $('overlay').textContent = ''; return resolve(true); }
+      $('overlay').textContent = s--; timer = setTimeout(tick, 1000);
+    };
+    tick();
+  });
+}
+const pad = n => String(n).padStart(2, '0');
+const stamp = d => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+$('typeSel').onchange = () => $('count').value = $('typeSel').selectedOptions[0].dataset.n;
+
+$('btnStart').onclick = async () => {
+  if (running) return;
+  if (!video.videoWidth) return setStatus('Camera not ready');
+  reset(false); beep();                                   // beep here unlocks audio on iOS
+  const n = Math.min(12, Math.max(4, +$('count').value || 6)), iv = Math.max(1, +$('interval').value || 3);
+  running = true; startTime = new Date(); $('btnStart').disabled = true;
+  for (let i = 1; i <= n; i++) {
+    setStatus(`Photo ${i}/${n} — turn the device to a new angle`);
+    if (!(await countdown(iv))) return;
+    await snap();
+  }
+  running = false; $('btnA4').disabled = false;
+  setStatus(`${n} photos taken. Show the A4 paper — scanning barcode automatically... (or press "Capture A4 paper")`);
+  scanning = true; lastCode = null; hits = 0; scanLoop();
+};
+$('btnA4').onclick = () => captureA4(decodeBarcode(), 'barcode');
+
+// ---------- Save: folder (PC) -> share sheet (phone) -> ZIP download ----------
+$('btnSave').onclick = async () => {
+  const wb = $('wbill').value.trim().replace(/[\\/:*?"<>|\s]/g, '');
+  if (!wb) return setStatus('Please enter the W-Bill No');
+  const base = `${wb}_${stamp(startTime)}`;
+  const files = shots.map((b, i) => new File([b], `${base}_${i + 1}.jpg`, { type: 'image/jpeg' }));
+  try {
+    if (HAS_PICKER) {                       // PC: always save straight into the folder
+      await ensureFolder();
+      const dir = await rootDir.getDirectoryHandle(base, { create: true });
+      for (const f of files) { const w = await (await dir.getFileHandle(f.name, { create: true })).createWritable(); await w.write(f); await w.close(); }
+      setStatus(`✓ Saved ${files.length} photos to ${rootDir.name}\\${base}\\`);
+    } else if (navigator.canShare && navigator.canShare({ files })) {
+      await navigator.share({ files, title: base });
+      setStatus(`✓ Shared ${files.length} photos (${base})`);
+    } else {
+      const zip = new JSZip(), folder = zip.folder(base);
+      files.forEach(f => folder.file(f.name, f));
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(await zip.generateAsync({ type: 'blob' })); a.download = base + '.zip'; a.click();
+      setStatus(`✓ Downloaded ${base}.zip (${files.length} photos)`);
+    }
+    $('wbill').disabled = $('btnSave').disabled = true; $('btnStart').disabled = false;
+  } catch (e) { setStatus('Save failed: ' + e.message); }
+};
+
+// ---------- Reset / keys ----------
+function reset(msg = true) {
+  running = false; scanning = false; clearTimeout(timer); shots = []; $('overlay').textContent = '';
+  $('thumbs').innerHTML = ''; $('wbill').value = '';
+  $('wbill').disabled = $('btnSave').disabled = $('btnA4').disabled = true; $('btnStart').disabled = false;
+  if (msg) setStatus('Reset');
+}
+$('btnCancel').onclick = () => reset();
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' && document.activeElement.tagName !== 'INPUT') { e.preventDefault(); $('btnStart').click(); }
+  if (e.key === 'Enter' && !$('btnSave').disabled) $('btnSave').click();
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<title>CamPhotoscan Demo</title>
+<style>
+  body{margin:0;font-family:"Microsoft JhengHei",sans-serif;background:#1e1e1e;color:#eee;display:flex;height:100vh}
+  #left{flex:1;position:relative;background:#000;display:flex;align-items:center;justify-content:center}
+  video{max-width:100%;max-height:100%}
+  #overlay{position:absolute;top:20px;left:0;right:0;text-align:center;font-size:48px;font-weight:bold;text-shadow:0 0 8px #000}
+  #flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .25s}
+  #right{width:340px;padding:16px;overflow-y:auto;box-sizing:border-box}
+  label{display:block;margin:10px 0 4px;font-size:14px;color:#aaa}
+  select,input,button{width:100%;padding:8px;font-size:15px;box-sizing:border-box;border-radius:4px;border:1px solid #555;background:#2d2d2d;color:#eee}
+  button{margin-top:8px;cursor:pointer;background:#0e639c;border:none}
+  button:disabled{background:#444;cursor:not-allowed;color:#888}
+  #btnCancel{background:#a1260d}
+  #status{margin-top:14px;padding:10px;background:#333;border-radius:4px;min-height:40px}
+  #thumbs{display:flex;flex-wrap:wrap;gap:4px;margin-top:10px}
+  #thumbs img{width:76px;height:57px;object-fit:cover;border:1px solid #555}
+  .row{display:flex;gap:8px}.row>div{flex:1}
+</style>
+</head>
+<body>
+<div id="left">
+  <video id="video" autoplay playsinline muted></video>
+  <div id="overlay"></div>
+  <div id="flash"></div>
+</div>
+<div id="right">
+  <h3 style="margin:0">CamPhotoscan Demo</h3>
+  <label>鏡頭</label>
+  <select id="camSel"></select>
+  <label>儲存根目錄</label>
+  <button id="btnFolder">選擇資料夾 (例: C:\Photos\PHOTOSCAN)</button>
+  <div id="folderName" style="font-size:13px;margin-top:4px;color:#8c8">未選擇</div>
+  <label>產品類型</label>
+  <select id="typeSel">
+    <option value="6">電話 (6 張)</option>
+    <option value="4">手錶 (4 張)</option>
+    <option value="8">平板 (8 張)</option>
+    <option value="12">手提電腦 (12 張)</option>
+  </select>
+  <div class="row">
+    <div><label>張數 (4-12)</label><input id="count" type="number" min="4" max="12" value="6"></div>
+    <div><label>間隔 (秒)</label><input id="interval" type="number" min="1" max="10" value="3"></div>
+  </div>
+  <button id="btnStart">開始拍攝 (空白鍵)</button>
+  <button id="btnA4" disabled>拍 A4 紙 (W-Bill No)</button>
+  <label>W-Bill No</label>
+  <input id="wbill" placeholder="拍 A4 後輸入" disabled>
+  <button id="btnSave" disabled>儲存 (Enter)</button>
+  <button id="btnCancel">取消 / 重設</button>
+  <div id="status">請允許使用相機</div>
+  <div id="thumbs"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video');
+let stream, rootDir = null, shots = [], startTime = null, running = false, timer = null;
+
+// ---------- Camera ----------
+async function startCam(deviceId) {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { deviceId: deviceId ? { exact: deviceId } : undefined, width: { ideal: 1920 }, height: { ideal: 1080 } }
+  });
+  video.srcObject = stream;
+}
+async function listCams() {
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  $('camSel').innerHTML = devs.map((d, i) => `<option value="${d.deviceId}">${d.label || '鏡頭 ' + (i + 1)}</option>`).join('');
+  const cur = stream && stream.getVideoTracks()[0].getSettings().deviceId;
+  if (cur) $('camSel').value = cur;
+}
+$('camSel').onchange = e => startCam(e.target.value);
+startCam().then(listCams).then(() => setStatus('相機就緒。選擇資料夾及產品類型後按「開始」'))
+  .catch(e => setStatus('無法開啟相機: ' + e.message));
+
+// ---------- Folder ----------
+$('btnFolder').onclick = async () => {
+  if (!window.showDirectoryPicker) { setStatus('此瀏覽器不支援選資料夾，將改為下載檔案。請用 Edge/Chrome。'); return; }
+  try {
+    rootDir = await window.showDirectoryPicker({ mode: 'readwrite' });
+    $('folderName').textContent = '已選擇: ' + rootDir.name;
+  } catch (e) { /* user cancelled */ }
+};
+
+// ---------- Capture ----------
+function setStatus(msg) { $('status').textContent = msg; }
+function beep() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)(), o = ctx.createOscillator();
+    o.connect(ctx.destination); o.frequency.value = 880; o.start(); o.stop(ctx.currentTime + 0.12);
+  } catch (e) {}
+}
+function snap() {
+  return new Promise(resolve => {
+    const c = document.createElement('canvas');
+    c.width = video.videoWidth; c.height = video.videoHeight;
+    c.getContext('2d').drawImage(video, 0, 0);
+    $('flash').style.opacity = 1; setTimeout(() => $('flash').style.opacity = 0, 120); beep();
+    c.toBlob(blob => {
+      shots.push(blob);
+      const img = document.createElement('img'); img.src = URL.createObjectURL(blob); $('thumbs').appendChild(img);
+      resolve();
+    }, 'image/jpeg', 0.92);
+  });
+}
+function countdown(sec) {
+  return new Promise(resolve => {
+    let s = sec;
+    const tick = () => {
+      if (!running) return resolve(false);
+      if (s <= 0) { $('overlay').textContent = ''; return resolve(true); }
+      $('overlay').textContent = s; s--; timer = setTimeout(tick, 1000);
+    };
+    tick();
+  });
+}
+function pad(n) { return String(n).padStart(2, '0'); }
+function stamp(d) { return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`; }
+
+$('typeSel').onchange = e => $('count').value = e.target.value;
+
+$('btnStart').onclick = async () => {
+  if (running) return;
+  if (!video.videoWidth) return setStatus('相機未就緒');
+  reset(false);
+  const n = Math.min(12, Math.max(4, +$('count').value || 6));
+  const iv = Math.max(1, +$('interval').value || 3);
+  running = true; startTime = new Date();
+  $('btnStart').disabled = true;
+  for (let i = 1; i <= n; i++) {
+    setStatus(`第 ${i}/${n} 張 — 請轉動設備角度`);
+    if (!(await countdown(iv))) return;
+    await snap();
+  }
+  running = false;
+  $('btnA4').disabled = false;
+  setStatus(`已拍 ${n} 張。請放上 A4 紙 (W-Bill No)，然後按「拍 A4 紙」`);
+};
+
+$('btnA4').onclick = async () => {
+  await snap();
+  $('btnA4').disabled = true;
+  $('wbill').disabled = false; $('btnSave').disabled = false; $('wbill').focus();
+  setStatus('請輸入 W-Bill No 然後按「儲存」');
+};
+
+// ---------- Save ----------
+$('btnSave').onclick = async () => {
+  const wb = $('wbill').value.trim().replace(/[\\/:*?"<>|\s]/g, '');
+  if (!wb) return setStatus('請輸入 W-Bill No');
+  const base = `${wb}_${stamp(startTime)}`;
+  try {
+    if (rootDir) {
+      const dir = await rootDir.getDirectoryHandle(base, { create: true });
+      for (let i = 0; i < shots.length; i++) {
+        const fh = await dir.getFileHandle(`${base}_${i + 1}.jpg`, { create: true });
+        const w = await fh.createWritable(); await w.write(shots[i]); await w.close();
+      }
+      setStatus(`✓ 已儲存 ${shots.length} 張到 ${rootDir.name}\\${base}\\`);
+    } else {
+      shots.forEach((b, i) => {
+        const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = `${base}_${i + 1}.jpg`; a.click();
+      });
+      setStatus(`✓ 已下載 ${shots.length} 張 (未選資料夾)`);
+    }
+    $('wbill').disabled = true; $('btnSave').disabled = true; $('btnStart').disabled = false;
+  } catch (e) { setStatus('儲存失敗: ' + e.message); }
+};
+
+// ---------- Reset / keys ----------
+function reset(msg = true) {
+  running = false; clearTimeout(timer); shots = []; $('overlay').textContent = '';
+  $('thumbs').innerHTML = ''; $('wbill').value = '';
+  $('wbill').disabled = $('btnSave').disabled = $('btnA4').disabled = true; $('btnStart').disabled = false;
+  if (msg) setStatus('已重設');
+}
+$('btnCancel').onclick = () => reset();
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' && document.activeElement.tagName !== 'INPUT') { e.preventDefault(); $('btnStart').click(); }
+  if (e.key === 'Enter' && !$('btnSave').disabled) $('btnSave').click();
+});
+</script>
+</body>
+</html>
